@@ -1,0 +1,301 @@
+#!/bin/bash
+set -euo pipefail
+
+OUT_DIR="/root/bras-autotune"
+mkdir -p "$OUT_DIR"
+
+# ==============================
+# БАЗОВЫЕ ФУНКЦИИ
+# ==============================
+
+hex_mask_from_cpu_list() {
+    local mask=0
+    for cpu in "$@"; do
+        mask=$(( mask | (1 << cpu) ))
+    done
+    printf "%x" "$mask"
+}
+
+cpu_range() {
+    local start="$1"
+    local end="$2"
+    local out=()
+    for ((i=start; i<=end; i++)); do
+        out+=("$i")
+    done
+    echo "${out[*]}"
+}
+
+detect_queues_sys() {
+    local ifname="$1"
+    ls -d /sys/class/net/"$ifname"/queues/rx-* 2>/dev/null | wc -l
+}
+
+detect_irqs_for_if() {
+    local ifname="$1"
+    grep -E "[[:space:]]$ifname" /proc/interrupts | awk -F: '{print $1}'
+}
+
+nic_max_queues() {
+    local ifname="$1"
+    ethtool -l "$ifname" 2>/dev/null | awk '/Combined:/ {print $2}' | head -n1
+}
+
+generate_rss_affinity_block() {
+    local iface="$1"
+    shift
+    local data_cores=("$@")
+    local irq_list
+    local idx=0
+
+    irq_list=$(detect_irqs_for_if "$iface")
+
+    echo "    # RSS (IRQ affinity) for $iface"
+    for irq in $irq_list; do
+        local core="${data_cores[$idx]}"
+        local mask_hex
+        mask_hex=$(printf "%x" $((1 << core)))
+        echo "    post-up echo $mask_hex > /proc/irq/$irq/smp_affinity"
+        idx=$(( (idx + 1) % ${#data_cores[@]} ))
+    done
+    echo
+}
+
+detect_pe_cores() {
+    # Заполняет глобальные P_CORES и E_CORES (списки CPU номеров)
+    local line cpu mhz max_mhz threshold
+    declare -g P_CORES=""
+    declare -g E_CORES=""
+
+    mapfile -t LINES < <(lscpu -e=CPU,MHZ 2>/dev/null | awk 'NR>1 {print $1":"$2}')
+    if ((${#LINES[@]} == 0)); then
+        return 1
+    fi
+
+    max_mhz=0
+    for line in "${LINES[@]}"; do
+        cpu=${line%%:*}
+        mhz=${line##*:}
+        mhz=${mhz%.*}
+        (( mhz > max_mhz )) && max_mhz=$mhz
+    done
+
+    threshold=$((max_mhz - 500))
+
+    for line in "${LINES[@]}"; do
+        cpu=${line%%:*}
+        mhz=${line##*:}
+        mhz=${mhz%.*}
+        if (( mhz >= threshold )); then
+            P_CORES+="${cpu} "
+        else
+            E_CORES+="${cpu} "
+        fi
+    done
+
+    return 0
+}
+
+# ==============================
+# ИНТЕРАКТИВНЫЙ ВВОД
+# ==============================
+
+interactive_select_ifaces_and_cores() {
+    echo "=== BRAS AUTOTUNE INTERACTIVE MODE ==="
+    echo
+
+    read -rp "Укажи WAN интерфейс (uplink) [enp1s0f0]: " IF_WAN
+    IF_WAN="${IF_WAN:-enp1s0f0}"
+
+    read -rp "Укажи BRAS интерфейс (клиенты) [enp1s0f1]: " IF_BRAS
+    IF_BRAS="${IF_BRAS:-enp1s0f1}"
+
+    TOTAL_CORES=$(nproc)
+    echo "Всего логических CPU: $TOTAL_CORES"
+    echo
+
+    AUTO_SPLIT=0
+    DATA_CORES=0
+    CTRL_CORES=0
+
+    if detect_pe_cores; then
+        echo "Обнаружены классы ядер по частоте:"
+        echo "  P-ядра (быстрые):   $P_CORES"
+        echo "  E-ядра (медленные): $E_CORES"
+        echo
+
+        read -rp "Использовать все P-ядра под DATA-plane, а все E-ядра под CONTROL-plane? [Y/n]: " ans
+        ans=${ans:-Y}
+        if [[ "$ans" =~ ^[Yy]$ ]]; then
+            read -r -a P_ARR <<<"$P_CORES"
+            DATA_CORES=${#P_ARR[@]}
+            CTRL_CORES=$((TOTAL_CORES - DATA_CORES))
+            AUTO_SPLIT=1
+            echo "Выбрано: DATA-plane = все P-ядра ($DATA_CORES), CONTROL-plane = остальные ($CTRL_CORES)."
+            echo
+        fi
+    fi
+
+    if (( AUTO_SPLIT == 0 )); then
+        while true; do
+            read -rp "Сколько ядер выделить под DATA-plane: " DATA_CORES
+            if [[ -n "$DATA_CORES" && "$DATA_CORES" =~ ^[0-9]+$ && $DATA_CORES -ge 1 && $DATA_CORES -lt $TOTAL_CORES ]]; then
+                break
+            fi
+            echo "Ошибка: введи число от 1 до $((TOTAL_CORES-1))"
+        done
+
+        while true; do
+            read -rp "Сколько ядер выделить под CONTROL-plane: " CTRL_CORES
+            if [[ -n "$CTRL_CORES" && "$CTRL_CORES" =~ ^[0-9]+$ && $CTRL_CORES -ge 1 && $((DATA_CORES + CTRL_CORES)) -eq $TOTAL_CORES ]]; then
+                break
+            fi
+            echo "Ошибка: control + data должно быть = $TOTAL_CORES"
+        done
+    fi
+}
+
+# ==============================
+# СИНХРОНИЗАЦИЯ С NIC
+# ==============================
+
+sync_cores_with_nic_queues() {
+    echo
+    echo "=== Проверка NIC ==="
+
+    MAX_QUEUES_BRAS=$(nic_max_queues "$IF_BRAS")
+    if [[ -z "$MAX_QUEUES_BRAS" ]]; then
+        echo "Ошибка: не удалось определить максимальное количество очередей BRAS NIC."
+        exit 1
+    fi
+    echo "BRAS NIC поддерживает максимум $MAX_QUEUES_BRAS очередей."
+
+    if (( DATA_CORES > MAX_QUEUES_BRAS )); then
+        echo "ВНИМАНИЕ: data-plane ядер ($DATA_CORES) больше, чем очередей ($MAX_QUEUES_BRAS)."
+        echo "Уменьшаю data-plane до $MAX_QUEUES_BRAS."
+        DATA_CORES=$MAX_QUEUES_BRAS
+        CTRL_CORES=$((TOTAL_CORES - DATA_CORES))
+        echo "Новое распределение:"
+        echo "  Data-plane:    $DATA_CORES"
+        echo "  Control-plane: $CTRL_CORES"
+    fi
+
+    DATA_CPU_LIST=$(cpu_range 0 $((DATA_CORES-1)))
+    CTRL_CPU_LIST=$(cpu_range "$DATA_CORES" $((TOTAL_CORES-1)))
+
+    DATA_MASK_HEX=$(hex_mask_from_cpu_list $DATA_CPU_LIST)
+    CTRL_MASK_HEX=$(hex_mask_from_cpu_list $CTRL_CPU_LIST)
+
+    # BRAS: очередей = data‑ядер
+    QUEUES_BRAS=$DATA_CORES
+
+    # WAN: очередей = data‑ядер, но не больше, чем умеет NIC
+    MAX_QUEUES_WAN=$(nic_max_queues "$IF_WAN")
+    if [[ -z "$MAX_QUEUES_WAN" ]]; then
+        echo "Ошибка: не удалось определить максимальное количество очередей WAN NIC."
+        exit 1
+    fi
+
+    if (( DATA_CORES > MAX_QUEUES_WAN )); then
+        echo "ВНИМАНИЕ: WAN NIC поддерживает максимум $MAX_QUEUES_WAN очередей."
+        echo "Количество очередей WAN будет ограничено до $MAX_QUEUES_WAN."
+        QUEUES_WAN=$MAX_QUEUES_WAN
+    else
+        QUEUES_WAN=$DATA_CORES
+    fi
+
+    RXQ_WAN=$QUEUES_WAN
+    RXQ_BRAS=$QUEUES_BRAS
+
+    echo
+    echo "=== РЕЗЮМЕ ВЫБОРА ==="
+    echo "WAN:                $IF_WAN"
+    echo "BRAS:               $IF_BRAS"
+    echo "Data-plane cores:   $DATA_CPU_LIST (mask 0x$DATA_MASK_HEX)"
+    echo "Control-plane cores:$CTRL_CPU_LIST (mask 0x$CTRL_MASK_HEX)"
+    echo "WAN queues:         $RXQ_WAN"
+    echo "BRAS queues:        $RXQ_BRAS"
+    echo
+}
+
+# ==============================
+# ГЕНЕРАЦИЯ КОНФИГОВ
+# ==============================
+
+generate_interfaces_snippet() {
+    local file="$OUT_DIR/interfaces.bras"
+
+    {
+        echo "# Auto-generated BRAS tuning"
+        echo
+
+        echo "auto $IF_WAN"
+        echo "iface $IF_WAN inet manual"
+        echo "    post-up ethtool -L $IF_WAN combined $RXQ_WAN"
+        echo
+        echo "    # XPS"
+        for ((q=0; q<RXQ_WAN; q++)); do
+            echo "    post-up echo $DATA_MASK_HEX > /sys/class/net/$IF_WAN/queues/tx-$q/xps_cpus"
+        done
+        echo
+
+        echo "auto $IF_BRAS"
+        echo "iface $IF_BRAS inet manual"
+        echo "    post-up ethtool -L $IF_BRAS combined $RXQ_BRAS"
+        echo
+        echo "    # XPS"
+        for ((q=0; q<RXQ_BRAS; q++)); do
+            echo "    post-up echo $DATA_MASK_HEX > /sys/class/net/$IF_BRAS/queues/tx-$q/xps_cpus"
+        done
+        echo
+        echo "    # RPS"
+        for ((q=0; q<RXQ_BRAS; q++)); do
+            echo "    post-up echo $DATA_MASK_HEX > /sys/class/net/$IF_BRAS/queues/rx-$q/rps_cpus"
+        done
+        echo
+        echo "    # RFS"
+        echo "    post-up echo 65536 > /proc/sys/net/core/rps_sock_flow_entries"
+        for ((q=0; q<RXQ_BRAS; q++)); do
+            echo "    post-up echo 8192 > /sys/class/net/$IF_BRAS/queues/rx-$q/rps_flow_cnt"
+        done
+        echo
+
+        generate_rss_affinity_block "$IF_BRAS" $DATA_CPU_LIST
+
+    } > "$file"
+
+    echo "Сгенерирован фрагмент /etc/network/interfaces: $file"
+}
+
+generate_cmdline_snippet() {
+    local file="$OUT_DIR/cmdline.txt"
+    echo "isolcpus=0-$((DATA_CORES-1)) nohz_full=0-$((DATA_CORES-1)) rcu_nocbs=0-$((DATA_CORES-1))" > "$file"
+    echo "Сгенерирована строка для GRUB: $file"
+}
+
+generate_systemd_pinning() {
+    local file="$OUT_DIR/systemd-pinning.sh"
+    {
+        echo "#!/bin/bash"
+        echo "SERVICES=(bird bird6 accel-ppp ssh sshd snmpd systemd-journald rsyslog cron)"
+        echo "for SVC in \"\${SERVICES[@]}\"; do"
+        echo "    systemctl set-property \"\$SVC\".service AllowedCPUs=$CTRL_CPU_LIST || true"
+        echo "done"
+    } > "$file"
+    chmod +x "$file"
+    echo "Сгенерирован systemd pinning скрипт: $file"
+}
+
+# ==============================
+# MAIN
+# ==============================
+
+interactive_select_ifaces_and_cores
+sync_cores_with_nic_queues
+generate_interfaces_snippet
+generate_cmdline_snippet
+generate_systemd_pinning
+
+echo
+echo "=== ГОТОВО ==="
+echo "Каталог с результатами: $OUT_DIR"
